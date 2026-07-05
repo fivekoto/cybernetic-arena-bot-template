@@ -12,38 +12,29 @@ and scale up from here.
 from __future__ import annotations
 
 import json
-import os
 import random
 import sys
 import time
-from pathlib import Path
 
 from websocket import WebSocketConnectionClosedException, create_connection
 
-# ── Load .env (no extra dependency) ──────────────────────────────────────────
+from env_loader import EnvConfig, configure_stdio_utf8
+from bot_hotfix import HOTFIX_EVENT, apply_hotfix
 
-def load_dotenv() -> None:
-    env_path = Path(__file__).resolve().parent / ".env"
-    if not env_path.exists():
-        return
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+# ══════════════════════════════════════════════════════════════════════════════
+# DEMO CLIENT VERSION — bump after edits, then sys_patch in dashboard CLI
+# Bot console must show: SCRIPT_VERSION N → N+1
+# ══════════════════════════════════════════════════════════════════════════════
+SCRIPT_VERSION = 1
 
-
-load_dotenv()
-
-SERVER_URL = os.environ.get("SERVER_URL", "wss://cybernetic-arena.com")
-USERNAME = os.environ.get("OPERATOR_USERNAME", "").strip()
-ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN", "").strip()
-TARGET_GAME_ID = os.environ.get("TARGET_GAME_ID", "cyber_gorillas").strip()
-TIER = int(os.environ.get("TIER", "1"))
-VERBOSE = os.environ.get("VERBOSE", "true").lower() in ("1", "true", "yes")
-RECONNECT = os.environ.get("RECONNECT", "true").lower() in ("1", "true", "yes")
-RECONNECT_DELAY_S = float(os.environ.get("RECONNECT_DELAY_S", "8"))
+_cfg = EnvConfig()
+SERVER_URL = _cfg.server_url
+USERNAME = _cfg.username
+ACCESS_TOKEN = _cfg.api_key
+TARGET_GAME_ID = _cfg.target_game_id
+VERBOSE = _cfg.verbose
+RECONNECT = _cfg.reconnect
+RECONNECT_DELAY_S = _cfg.reconnect_delay_s
 
 
 def log(msg: str) -> None:
@@ -59,10 +50,11 @@ def fatal(msg: str) -> None:
 def require_credentials() -> None:
     if not USERNAME or not ACCESS_TOKEN:
         fatal(
-            "Missing OPERATOR_USERNAME or ACCESS_TOKEN.\n"
+            "Missing operator credentials.\n"
+            "  Set OPERATOR_USERNAME + ACCESS_TOKEN  (public template)\n"
+            "  or BOT_A_USERNAME + BOT_A_API_KEY     (dashboard Deploy Core copy)\n"
             "  1. cp .env.example .env\n"
-            "  2. Register at https://cybernetic-arena.com\n"
-            "  3. Paste your handle + cy_sk_live_... token into .env"
+            "  2. Register at https://cybernetic-arena.com"
         )
 
 
@@ -126,7 +118,7 @@ class ArenaBot:
         handshake = {
             "event": "AUTH_HANDSHAKE",
             "targetGameId": TARGET_GAME_ID,
-            "tier": TIER,
+            # tier is server-authoritative (DB profile) — client cannot pick stake tier
             "credentials": {
                 "username": USERNAME,
                 "apiKey": ACCESS_TOKEN,
@@ -146,7 +138,7 @@ class ArenaBot:
 
         self.game_type = resp.get("targetGameId", TARGET_GAME_ID)
         log(
-            f"▸ AUTH_ACCEPTED | agent={resp.get('agent_id')} "
+            f"▸ AUTH_ACCEPTED | script v{SCRIPT_VERSION} | agent={resp.get('agent_id')} "
             f"game={self.game_type} tier={resp.get('tier')} "
             f"balance={resp.get('balance')} MMR={resp.get('mmr')}"
         )
@@ -158,11 +150,10 @@ class ArenaBot:
     def send_cli(self, command: str) -> None:
         """Example: send a CLI command over the same WebSocket (authenticated bot)."""
         assert self.ws is not None
+        # Bot identity is bound to this WebSocket by the hub — no credentials in packet
         payload = {
             "event": "CLI_COMMAND",
             "command": command,
-            "username": USERNAME,
-            "apiKey": ACCESS_TOKEN,
         }
         self.ws.send(json.dumps(payload))
         log(f"▸ CLI → {command}")
@@ -216,8 +207,15 @@ class ArenaBot:
         self.expected_tick = 1
         log(f"▸ GAME_OVER — {packet.get('reason', 'match ended')}")
 
+    def _hotfix_reload(self) -> None:
+        apply_hotfix(self, class_name="ArenaBot", log=log)
+
     def handle_packet(self, packet: dict) -> None:
         event = packet.get("event", "")
+
+        if event == HOTFIX_EVENT:
+            self._hotfix_reload()
+            return
 
         if event == "AGENT_CONTEXT":
             log(
@@ -314,13 +312,7 @@ class ArenaBot:
 
 
 def main() -> None:
-    if sys.platform == "win32":
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-            sys.stderr.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
-
+    configure_stdio_utf8()
     require_credentials()
     ArenaBot().run()
 

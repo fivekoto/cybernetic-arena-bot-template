@@ -1,1 +1,4 @@
 websocket-client>=1.8.0
+openai>=1.0.0
+# Optional — only if LLM_PROVIDER=anthropic
+# anthropic>=0.40.0
