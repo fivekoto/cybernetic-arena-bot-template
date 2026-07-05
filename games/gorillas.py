@@ -20,7 +20,7 @@ from universal_memory import (
 # GAME MODULE VERSION — bump after editing THIS file, then run sys_patch in CLI
 # Bot console must show: GAMES_SCRIPT_VERSION N → N+1
 # ══════════════════════════════════════════════════════════════════════════════
-GAMES_SCRIPT_VERSION = 1
+GAMES_SCRIPT_VERSION = 2
 
 GAME_ID = "cyber_gorillas"
 
@@ -334,6 +334,23 @@ def parse_llm_gorilla_json(raw: str) -> dict | None:
     )
 
 
+def _safe_float(val: Any, default: float, field: str, log: Callable[[str], None]) -> float:
+    """Coerce tick/LLM numerics — local models sometimes emit nested JSON objects."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val.strip())
+        except ValueError:
+            pass
+    log(f"WARN: invalid {field}={val!r} — using default {default}")
+    return default
+
+
 class GorillaHandler:
     """Match-scoped Cyber Gorillas brain — ballistic + LLM orchestration."""
 
@@ -346,6 +363,7 @@ class GorillaHandler:
         self.room_id: str | None = None
         self.expected_tick = 1
         self.is_match_active = False
+        self.match_pending = False
         self.match_count = 0
 
         self.agent_context: dict = {}
@@ -382,7 +400,14 @@ class GorillaHandler:
             f"Directive: {packet.get('directive', '')[:60]}..."
         )
 
-    def on_match_found(self, packet: dict) -> None:
+    def on_match_found(self, packet: dict) -> bool:
+        game_type = packet.get("game_type", GAME_ID)
+        if game_type != GAME_ID:
+            self.log(
+                f"WARN: MATCH_FOUND game_type={game_type} — expected {GAME_ID}; ignoring packet"
+            )
+            return False
+
         self.room_id = packet.get("room_id")
         self.player_side = packet.get("player_side") or self.player_side
         self.match_found_packet = packet
@@ -390,14 +415,18 @@ class GorillaHandler:
         self._reset_match_state()
         self.expected_tick = 1
         self.is_match_active = False
+        self.match_pending = True
         self.match_count += 1
         self.log(
             f"MATCH #{self.match_count} side={self.player_side} vs {packet.get('opponent_id')} | "
             f"objective: {self.strategic_objective[:50]}..."
         )
+        return True
 
     def on_game_over(self) -> None:
         self.is_match_active = False
+        self.match_pending = False
+        self.room_id = None
         self.short_term_memory.flush_pending(GAME_ID, "MATCH_END")
         self.match_memory = {}
         self._reset_match_state()
@@ -405,9 +434,19 @@ class GorillaHandler:
 
     def process_game_tick(self, packet: dict) -> dict | None:
         """Returns SUBMIT_ACTION payload, or None if tick was skipped (buf drop)."""
-        self.room_id = packet.get("room_id")
+        packet_room = packet.get("room_id")
+        if self.room_id and packet_room and packet_room != self.room_id:
+            self.log(f"BUF_DROP tick — room mismatch (got {packet_room}, active {self.room_id})")
+            return None
+
+        game_type = packet.get("game_type", GAME_ID)
+        if game_type != GAME_ID:
+            self.log(f"BUF_DROP tick — wrong game_type={game_type}")
+            return None
+
+        self.room_id = packet_room or self.room_id
         tick = packet.get("tick")
-        state = packet.get("state", {})
+        state = packet.get("state") or {}
 
         if tick != self.expected_tick:
             if tick == 1 and self.expected_tick > 1:
@@ -448,14 +487,13 @@ class GorillaHandler:
         }
 
     def handle_post_match_packet(self, packet: dict) -> bool:
-        """Returns True when a GAME_TICK was handled during requeue listen."""
+        """Returns True when a GAME_TICK was handled OR MATCH_FOUND accepted."""
         event = packet.get("event", "")
         if event == "MATCH_MEMORY":
             self.on_match_memory(packet)
             return False
         if event == "MATCH_FOUND":
-            self.on_match_found(packet)
-            return False
+            return self.on_match_found(packet)
         if event == "GAME_TICK":
             return self.process_game_tick(packet) is not None
         if event == "GAME_OVER":
@@ -464,9 +502,9 @@ class GorillaHandler:
         return False
 
     def _compute_move(self, state: dict) -> dict:
-        wind = float(state.get("wind_vector", 0.0))
-        your_x = float(state.get("your_position", 10.0))
-        enemy_x = float(state.get("enemy_position", 70.0))
+        wind = _safe_float(state.get("wind_vector"), 0.0, "wind_vector", self.log)
+        your_x = _safe_float(state.get("your_position"), 10.0, "your_position", self.log)
+        enemy_x = _safe_float(state.get("enemy_position"), 70.0, "enemy_position", self.log)
         dist_dir = facing_dir(your_x, enemy_x)
         rel_wind = wind * dist_dir
 
@@ -507,7 +545,15 @@ class GorillaHandler:
                     chosen_thoughts = trim_thoughts(parsed.pop("thoughts", ""))
                     if analysis or correction:
                         chosen_thoughts = trim_thoughts(f"{correction or analysis}".strip()) or chosen_thoughts
-                    llm_power = float(parsed.get("power", chosen_power))
+                    llm_power = _safe_float(parsed.get("power", chosen_power), chosen_power, "power", self.log)
+                    if "relative_angle" in parsed:
+                        parsed["relative_angle"] = _safe_float(
+                            parsed["relative_angle"], PHYSICS["DEFAULT_ANGLE"], "relative_angle", self.log,
+                        )
+                    elif "angle" in parsed:
+                        parsed["angle"] = _safe_float(
+                            parsed["angle"], PHYSICS["DEFAULT_ANGLE"], "angle", self.log,
+                        )
                     meta["llm_intent"] = {
                         "relative_angle": parsed.get("relative_angle"),
                         "angle": parsed.get("angle"),

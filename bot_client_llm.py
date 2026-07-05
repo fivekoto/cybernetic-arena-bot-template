@@ -142,8 +142,10 @@ class LLMBotOrchestrator:
                 self._submit_action(payload)
                 return True
             return False
-        if self.handler.handle_post_match_packet(packet):
-            return True
+        if event == "MATCH_FOUND":
+            if self.handler.on_match_found(packet):
+                return True
+            return False
         if event not in ("AUTH_ACCEPTED", "MATCHMAKING_JOINED", "CORE_STATE_UPDATE", "ARENA_LOG"):
             self.log(f"EVT: {event}")
         return False
@@ -159,7 +161,7 @@ class LLMBotOrchestrator:
         )
         if should_skip_post_match_connect(self.neural_sleep):
             return
-        if not self.handler.is_match_active:
+        if not self.handler.is_match_active and not getattr(self.handler, "match_pending", False):
             self.log("No match yet — sending connect fallback")
             self._send_connect()
 

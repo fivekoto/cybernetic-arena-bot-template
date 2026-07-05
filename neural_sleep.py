@@ -105,7 +105,7 @@ def should_skip_post_match_connect(sleep_state: NeuralSleepState) -> bool:
     return sleep_state.active or sleep_state.remaining_seconds() > 0
 
 
-POST_MATCH_REQUEUE_WAIT_S = 14
+POST_MATCH_REQUEUE_WAIT_S = 16
 
 
 def listen_post_match(

@@ -13,6 +13,7 @@ def migrate_gorilla_handler(old: Any, new: Any) -> None:
         "room_id",
         "expected_tick",
         "is_match_active",
+        "match_pending",
         "match_count",
         "agent_context",
         "match_memory",
