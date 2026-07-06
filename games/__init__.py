@@ -92,6 +92,10 @@ def create_handler(
 
     mod = _load_game_module(game_id)
     cls = getattr(mod, HANDLER_ATTR[game_id])
+    is_private = game_id != "cyber_gorillas" and _private_handler_module_path(game_id).is_file()
+    if game_id != "cyber_gorillas":
+        src = "private operator brain" if is_private else "public template"
+        log(f"BRAIN {game_id} ← {src}")
     if game_id == "cyber_matrix":
         return cls(mode, log, username)
     return cls(mode, log)

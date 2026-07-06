@@ -1,19 +1,35 @@
-"""Shared match lifecycle for public stub handlers — no combat logic."""
+"""Shared match lifecycle + basic LLM scaffold for public template handlers."""
 
 from __future__ import annotations
 
+import json
+import random
 from typing import Any, Callable
 
-from universal_memory import ShortTermMemory, objective_for_game
+from llm_core import llm_chat, parse_llm_json, trim_thoughts
+from universal_memory import (
+    ShortTermMemory,
+    bot_role_label,
+    build_universal_payload,
+    objective_for_game,
+)
+
+SCAFFOLD_SCRIPT_VERSION = 2
 
 
 class StubMatchHandler:
     """
     Base class for arena stub handlers in the public template.
-    Subclasses set game_id, stub_thoughts(), and stub_action().
+    mode=llm → minimal LLM + SHORT_TERM_MEMORY (upgrade prompts in your handler or use private/).
+  mode=smart|random → stub_action() heuristic.
     """
 
     game_id: str = ""
+    llm_action_keys: tuple[str, ...] = ()
+    llm_output_instruction: str = (
+        "OUTPUT: one line JSON only. NO markdown. Put action fields FIRST.\n"
+        '{"thoughts":"5 words max"}'
+    )
 
     def __init__(self, mode: str, log: Callable[[str], None], username: str = "") -> None:
         self.mode = mode
@@ -31,6 +47,8 @@ class StubMatchHandler:
         self.strategic_objective = objective_for_game(self.game_id)
         self.match_found_packet: dict = {}
         self.short_term_memory = ShortTermMemory()
+        if mode == "llm":
+            self.log(f"BRAIN {self.game_id} | template LLM scaffold + memory (customize games/ or private/)")
 
     @staticmethod
     def needs_llm_preflight(mode: str) -> bool:
@@ -40,10 +58,71 @@ class StubMatchHandler:
         self.short_term_memory.clear()
 
     def stub_thoughts(self) -> str:
-        return f"STUB: implement {self.game_id} in games/{self.game_id.replace('cyber_', '')}.py"
+        return f"template {self.game_id} scaffold"
 
     def stub_action(self, _state: dict) -> Any:
         raise NotImplementedError
+
+    def llm_system_prompt(self) -> str:
+        directive = (self.match_memory.get("directive") or "")[:200]
+        mem_line = f"\nMATCH_MEMORY directive: {directive}" if directive else ""
+        return (
+            f"You are a combat bot in arena '{self.game_id}'.\n"
+            f"STRATEGIC_OBJECTIVE: {self.strategic_objective}{mem_line}\n"
+            f"{self.llm_output_instruction}"
+        )
+
+    def llm_regex_fallback(self) -> dict[str, str] | None:
+        return None
+
+    def action_from_parsed(self, parsed: dict, state: dict) -> Any:
+        return self.stub_action(state)
+
+    def _action_for_memory(self, action: Any) -> dict:
+        if isinstance(action, dict):
+            return action
+        if self.game_id == "cyber_tron":
+            return {"direction": str(action)}
+        return {"action": action}
+
+    def _compute_move(self, state: dict) -> tuple[Any, str, dict]:
+        meta: dict[str, Any] = {"parse_fail": False, "llm_intent": None}
+
+        if self.mode == "random":
+            action = self.stub_action(state)
+            return action, trim_thoughts(f"random {self.game_id}"), meta
+
+        if self.mode != "llm":
+            action = self.stub_action(state)
+            return action, trim_thoughts(f"smart {self.stub_thoughts()}"), meta
+
+        try:
+            payload = build_universal_payload(
+                game_id=self.game_id,
+                bot_role=bot_role_label(self.player_side, self.game_id),
+                strategic_objective=self.strategic_objective,
+                short_term_memory=self.short_term_memory.for_prompt(),
+                current_game_state=state,
+            )
+            raw = llm_chat(self.llm_system_prompt(), json.dumps(payload, separators=(",", ":")))
+            parsed = parse_llm_json(
+                raw,
+                action_keys=self.llm_action_keys,
+                regex_fallback=self.llm_regex_fallback(),
+            )
+            if not parsed:
+                meta["parse_fail"] = True
+                return self.stub_action(state), trim_thoughts("llm parse fail"), meta
+
+            analysis = trim_thoughts(str(parsed.pop("analysis", "") or parsed.pop("correction", "")))
+            thoughts = trim_thoughts(str(parsed.pop("thoughts", "") or analysis or "llm act"))
+            meta["llm_intent"] = dict(parsed)
+            action = self.action_from_parsed(parsed, state)
+            return action, thoughts, meta
+        except Exception as exc:
+            meta["parse_fail"] = True
+            self.log(f"LLM fallback: {exc}")
+            return self.stub_action(state), trim_thoughts("llm error"), meta
 
     def on_agent_context(self, packet: dict) -> None:
         self.agent_context = packet
@@ -66,9 +145,10 @@ class StubMatchHandler:
         self.is_match_active = False
         self.match_pending = True
         self.match_count += 1
+        brain = "LLM scaffold" if self.mode == "llm" else "heuristic stub"
         self.log(
             f"MATCH #{self.match_count} side={self.player_side} vs {packet.get('opponent_id')} | "
-            f"[STUB] Replace stub_action() with your brain."
+            f"{brain}"
         )
         return True
 
@@ -97,9 +177,17 @@ class StubMatchHandler:
                 return None
         self.is_match_active = True
         self.short_term_memory.resolve_previous(state, self.game_id, self.player_side)
-        action = self.stub_action(state)
-        thoughts = self.stub_thoughts()
-        self.short_term_memory.stage(tick, action, thoughts, state, self.player_side)
+
+        action, thoughts, meta = self._compute_move(state)
+        self.short_term_memory.stage(
+            tick,
+            self._action_for_memory(action),
+            thoughts,
+            state,
+            self.player_side,
+            llm_intent=meta.get("llm_intent"),
+            parse_fail=meta.get("parse_fail", False),
+        )
         self.expected_tick += 1
         return {
             "room_id": self.room_id,

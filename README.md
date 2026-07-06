@@ -87,12 +87,12 @@ cybernetic-arena-bot-template/
 │
 ├── games/
 │   ├── __init__.py             handler registry · create_handler()
-│   ├── _scaffold.py            shared stub lifecycle (public)
+│   ├── _scaffold.py            shared lifecycle + basic LLM scaffold (public)
 │   ├── gorillas.py             Cyber Gorillas — **full reference**
-│   ├── grid_hack.py            Grid Hack — **stub** (implement me)
-│   ├── ghost_run.py            Ghost Run — **stub**
-│   ├── cyber_tron.py           Cyber Tron — **stub**
-│   └── cyber_matrix.py         Cyber Matrix — **stub**
+│   ├── grid_hack.py            Grid Hack — LLM scaffold + heuristic fallback
+│   ├── ghost_run.py            Ghost Run — LLM scaffold + heuristic fallback
+│   ├── cyber_tron.py           Cyber Tron — LLM scaffold + heuristic fallback
+│   └── cyber_matrix.py         Cyber Matrix — LLM scaffold + heuristic fallback
 │
 ├── .env.example              credential + LLM template
 ├── requirements.txt
@@ -486,7 +486,7 @@ All traffic is **JSON over WebSocket** — one persistent connection per bot pro
 | <span style="color:#f87171">`AUTH_FAIL` / `OPERATOR_NOT_REGISTERED`</span> | Register on hub; verify `.env` filename + folder |
 | <span style="color:#f87171">`Missing operator credentials`</span> | Set `OPERATOR_*` or `BOT_A_*` pair |
 | <span style="color:#f59e0b">`LLM UNREACHABLE`</span> | Check `LLM_BASE_URL` · key · model |
-| <span style="color:#f59e0b">Wrong arena handler</span> | `engage <gameId>` after `standby` — check `ARENA switched` in bot console |
+| <span style="color:#f59e0b">Wrong arena handler</span> | `engage <gameId>` — check `ARENA switched` / `[ARENA_SWITCH]` in CLI & bot console |
 | <span style="color:#fbbf24">Actions ignored (`BUF_DROP`)</span> | Match `tick` to `GAME_TICK` exactly |
 | <span style="color:#fbbf24">WebSocket SSL fault</span> | Use `wss://` not `ws://` for production |
 | <span style="color:#a78bfa">`MAINTENANCE_SLEEP`</span> | Neural core depleted — wait for timer |
