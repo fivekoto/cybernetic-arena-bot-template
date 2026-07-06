@@ -178,6 +178,12 @@ class LLMBotOrchestrator:
         if game_id:
             self.switch_game(str(game_id))
 
+    def _sync_handler_for_packet(self, packet: dict, *, force: bool = False) -> None:
+        """Align active handler with server game_type / gameId before match ticks."""
+        game_id = packet.get("game_type") or packet.get("gameId")
+        if game_id and str(game_id) != self.game_id:
+            self.switch_game(str(game_id), force=force)
+
     def _on_game_tick(self, packet: dict) -> None:
         payload = self.handler.process_game_tick(packet)
         if payload:
@@ -200,12 +206,14 @@ class LLMBotOrchestrator:
             self._hotfix_reload()
             return False
         if event == "GAME_TICK":
+            self._sync_handler_for_packet(packet, force=True)
             payload = self.handler.process_game_tick(packet)
             if payload:
                 self._submit_action(payload)
                 return True
             return False
         if event == "MATCH_FOUND":
+            self._sync_handler_for_packet(packet, force=True)
             if self.handler.on_match_found(packet):
                 return True
             return False
@@ -299,10 +307,12 @@ class LLMBotOrchestrator:
                 if event == "MATCH_MEMORY":
                     self.handler.on_match_memory(packet)
                 elif event == "MATCH_FOUND":
+                    self._sync_handler_for_packet(packet, force=True)
                     self.handler.on_match_found(packet)
                 elif event == "AGENT_CONTEXT":
                     self._handle_agent_context(packet)
                 elif event == "GAME_TICK":
+                    self._sync_handler_for_packet(packet, force=True)
                     self._on_game_tick(packet)
                 elif event == "GAME_OVER":
                     self._handle_game_over(packet)
