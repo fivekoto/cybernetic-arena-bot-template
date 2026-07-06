@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Cybernetic Arena — modular LLM competitive bot (Phase 1).
+Cybernetic Arena — universal modular LLM bot.
 
-Thin orchestrator: WebSocket lifecycle, auth, maintenance sleep, stats.
-Game logic lives in games/ — Phase 1 ships Cyber Gorillas fully operational.
+Thin orchestrator: WebSocket lifecycle, auth, maintenance sleep, stats, arena switch.
+Game logic lives in games/ — one process, all arenas; operator switches via CLI engage.
 
 Usage:
     python bot_client_llm.py
     python bot_client_llm.py --mode smart
-    python bot_client_llm.py --mode random
+    python bot_client_llm.py --game grid_hack
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import re
 import sys
 import time
 from typing import Any, Callable
@@ -23,7 +24,7 @@ from typing import Any, Callable
 from websocket import create_connection
 
 from env_loader import EnvConfig, configure_stdio_utf8
-from games import UnsupportedGameError, create_handler, validate_target_game
+from games import ALL_GAME_IDS, UnsupportedGameError, create_handler, validate_target_game
 from llm_core import check_llm_connectivity, init_llm
 from neural_sleep import (
     NeuralSleepState,
@@ -42,7 +43,7 @@ from hotfix_support import reload_game_handler
 # Bot console must show: SCRIPT_VERSION N → N+1
 # Game logic version lives in games/gorillas.py → GAMES_SCRIPT_VERSION
 # ══════════════════════════════════════════════════════════════════════════════
-SCRIPT_VERSION = 1
+SCRIPT_VERSION = 3
 
 
 class LLMBotOrchestrator:
@@ -56,10 +57,40 @@ class LLMBotOrchestrator:
         self.api_key = cfg.api_key
         self.game_id = cfg.target_game_id
         self.neural_sleep = NeuralSleepState()
-        self.handler = create_handler(self.game_id, mode, self.log)
+        self.handler = create_handler(self.game_id, mode, self.log, self.username)
 
         self.wins = self.losses = self.draws = 0
         self.match_count = 0
+        self.combat_armed = True
+        self._pending_arena: str | None = None
+
+    def switch_game(self, new_game_id: str, *, force: bool = False) -> bool:
+        """Swap active arena handler (runtime CLI engage / ARENA_SELECTED)."""
+        new_game_id = (new_game_id or "").strip()
+        if not new_game_id or new_game_id == self.game_id:
+            return False
+        if new_game_id not in ALL_GAME_IDS:
+            self.log(f"ARENA unknown: {new_game_id}")
+            return False
+        in_match = self.handler.is_match_active or getattr(self.handler, "match_pending", False)
+        if in_match and not force:
+            self._pending_arena = new_game_id
+            self.log(f"ARENA queued {new_game_id} — finish current match on {self.game_id} first")
+            return False
+        old = self.game_id
+        self.game_id = new_game_id
+        self.cfg.target_game_id = new_game_id
+        self.handler = create_handler(new_game_id, self.mode, self.log, self.username)
+        self._pending_arena = None
+        self.log(f"ARENA switched {old} → {new_game_id}")
+        return True
+
+    def _apply_pending_arena(self) -> None:
+        if self._pending_arena and not self.handler.is_match_active:
+            if not getattr(self.handler, "match_pending", False):
+                pending = self._pending_arena
+                self._pending_arena = None
+                self.switch_game(pending, force=True)
 
     def log(self, msg: str) -> None:
         if self.cfg.verbose:
@@ -70,7 +101,21 @@ class LLMBotOrchestrator:
         wr = round(self.wins / total * 100, 1) if total else 0
         return f"Matches: {total}  W:{self.wins} L:{self.losses} D:{self.draws}  WR:{wr}%"
 
+    def _apply_combat_state(self, packet: dict) -> None:
+        if "combatArmed" in packet:
+            self.combat_armed = bool(packet.get("combatArmed"))
+        elif packet.get("event") == "COMBAT_STANDBY":
+            self.combat_armed = False
+        elif packet.get("event") == "COMBAT_ENGAGED":
+            self.combat_armed = True
+        status = packet.get("statusLine")
+        if status:
+            self.log(status)
+
     def _send_connect(self) -> None:
+        if not self.combat_armed:
+            self.log("STAND DOWN — skipping connect (run engage or /combat engage)")
+            return
         # Identity comes from AUTH socket — username/apiKey in CLI are ignored for bots
         self.ws.send(json.dumps({
             "event": "CLI_COMMAND",
@@ -96,6 +141,7 @@ class LLMBotOrchestrator:
             self.ws.send(json.dumps({
                 "event": "AUTH_HANDSHAKE",
                 "targetGameId": self.game_id,
+                "botMode": self.mode,
                 # tier is server-authoritative (DB profile) — not sent; client cannot pick stake tier
                 "credentials": {"username": self.username, "apiKey": self.api_key},
             }))
@@ -111,6 +157,10 @@ class LLMBotOrchestrator:
                 self.neural_sleep.apply_packet(resp)
                 self.log(f"Energy:{resp.get('neuralEnergy', 0)} — MAINTENANCE_SLEEP active")
                 wait_while_sleeping(self.ws, self.neural_sleep, self.log)
+            self._apply_combat_state(resp)
+            auth_game = resp.get("targetGameId")
+            if auth_game:
+                self.switch_game(str(auth_game))
             return True
         except Exception as exc:
             self.log(f"Connect failed: {exc}")
@@ -119,6 +169,14 @@ class LLMBotOrchestrator:
     def _log_cli_response(self, packet: dict) -> None:
         for line in packet.get("lines") or []:
             self.log(f"QUEUE | {line}")
+            m = re.search(r"\[QUEUE\]\s+Arena:\s+(\S+)", line)
+            if m:
+                self.switch_game(m.group(1))
+
+    def _on_arena_selected(self, packet: dict) -> None:
+        game_id = packet.get("gameId")
+        if game_id:
+            self.switch_game(str(game_id))
 
     def _on_game_tick(self, packet: dict) -> None:
         payload = self.handler.process_game_tick(packet)
@@ -127,6 +185,11 @@ class LLMBotOrchestrator:
 
     def _post_match_handler(self, packet: dict) -> bool:
         event = packet.get("event", "")
+        if event in ("COMBAT_STANDBY", "COMBAT_ENGAGED"):
+            self._apply_combat_state(packet)
+            if packet.get("gameId"):
+                self.switch_game(str(packet["gameId"]))
+            return False
         if event == "CLI_RESPONSE":
             self._log_cli_response(packet)
             return False
@@ -162,8 +225,11 @@ class LLMBotOrchestrator:
         if should_skip_post_match_connect(self.neural_sleep):
             return
         if not self.handler.is_match_active and not getattr(self.handler, "match_pending", False):
-            self.log("No match yet — sending connect fallback")
-            self._send_connect()
+            if self.combat_armed:
+                self.log("No match yet — sending connect fallback")
+                self._send_connect()
+            else:
+                self.log("No match yet — STAND DOWN (engage to queue)")
 
     def _handle_agent_context(self, packet: dict) -> None:
         self.handler.on_agent_context(packet)
@@ -183,6 +249,7 @@ class LLMBotOrchestrator:
 
     def _handle_game_over(self, packet: dict) -> None:
         self.handler.on_game_over()
+        self._apply_pending_arena()
         winner_id = packet.get("winner_id")
         reason = packet.get("reason", "")
 
@@ -241,6 +308,12 @@ class LLMBotOrchestrator:
                     self._handle_game_over(packet)
                 elif event == "CLI_RESPONSE":
                     self._log_cli_response(packet)
+                elif event == "ARENA_SELECTED":
+                    self._on_arena_selected(packet)
+                elif event in ("COMBAT_STANDBY", "COMBAT_ENGAGED"):
+                    self._apply_combat_state(packet)
+                    if packet.get("gameId"):
+                        self.switch_game(str(packet["gameId"]))
                 elif event == HOTFIX_EVENT:
                     self._hotfix_reload()
                 elif event == "SYSTEM_WARNING":
@@ -267,12 +340,18 @@ class LLMBotOrchestrator:
 
 
 def parse_args(cfg: EnvConfig) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Cybernetic Arena modular LLM bot")
+    parser = argparse.ArgumentParser(description="Cybernetic Arena universal LLM bot")
     parser.add_argument(
         "--mode",
         choices=["llm", "smart", "random"],
         default=cfg.bot_mode,
-        help="llm = AI provider; smart = ballistic solver; random = testing",
+        help="llm = AI provider; smart = heuristic solver; random = testing",
+    )
+    parser.add_argument(
+        "--game",
+        default=cfg.target_game_id,
+        choices=sorted(ALL_GAME_IDS),
+        help="Initial arena (overrides TARGET_GAME_ID in .env)",
     )
     return parser.parse_args()
 
@@ -289,9 +368,12 @@ def main() -> None:
         sys.exit(1)
 
     args = parse_args(cfg)
+    cfg.target_game_id = args.game
     init_llm(cfg)
 
     bot = LLMBotOrchestrator(cfg, args.mode)
+    bot.game_id = args.game
+    bot.handler = create_handler(args.game, args.mode, bot.log, bot.username)
     try:
         bot.start()
     except KeyboardInterrupt:

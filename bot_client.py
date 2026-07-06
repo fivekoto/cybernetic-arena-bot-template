@@ -118,6 +118,7 @@ class ArenaBot:
         handshake = {
             "event": "AUTH_HANDSHAKE",
             "targetGameId": TARGET_GAME_ID,
+            "botMode": "heuristic",
             # tier is server-authoritative (DB profile) — client cannot pick stake tier
             "credentials": {
                 "username": USERNAME,
